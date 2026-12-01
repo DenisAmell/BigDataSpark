@@ -1,0 +1,169 @@
+name: bigdataspark
+
+x-spark-common: &spark-common
+  build: ./spark
+  image: bigdataspark-spark:3.5.3
+  volumes:
+    - ./jobs:/opt/jobs
+  networks: [lab]
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: bds_postgres
+    environment:
+      POSTGRES_DB: petshop
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - "./исходные данные:/data:ro"
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+      - ./checks:/checks:ro        
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U postgres -d petshop && psql -h localhost -U postgres -d petshop -tAc 'SELECT count(*) FROM mock_data' | grep -qx 10000"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks: [lab]
+
+
+  spark-master:
+    <<: *spark-common
+    container_name: bds_spark_master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+    environment:
+      SPARK_MASTER_HOST: spark-master
+      SPARK_NO_DAEMONIZE: "true"
+    ports:
+      - "8080:8080"   
+      - "4040:4040"   
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/spark-master/7077'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  spark-worker:
+    <<: *spark-common
+    container_name: bds_spark_worker
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_WORKER_CORES: "4"
+      SPARK_WORKER_MEMORY: "3g"
+      SPARK_NO_DAEMONIZE: "true"
+    ports:
+      - "8081:8081"   # Spark Worker UI
+    depends_on:
+      spark-master:
+        condition: service_healthy
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: bds_clickhouse
+    environment:
+      CLICKHOUSE_DB: reports
+      CLICKHOUSE_USER: spark
+      CLICKHOUSE_PASSWORD: spark
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "8123:8123"  
+      - "9000:9000"  
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    volumes:
+      - chdata:/var/lib/clickhouse
+      - ./checks:/checks:ro      
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client -u spark --password spark -q 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks: [lab]
+
+  cassandra:
+    image: cassandra:4.1
+    container_name: bds_cassandra
+    environment:
+      MAX_HEAP_SIZE: 1G
+      HEAP_NEWSIZE: 256M
+      CASSANDRA_CLUSTER_NAME: bds
+    ports:
+      - "9042:9042"
+    volumes:
+      - cassdata:/var/lib/cassandra
+      - ./checks:/checks:ro        
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'DESCRIBE KEYSPACES' > /dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 40s
+    networks: [lab]
+
+  mongodb:
+    image: mongo:7.0
+    container_name: bds_mongodb
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: example
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodata:/data/db
+      - ./checks:/checks:ro        
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "-u", "root", "-p", "example", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+    networks: [lab]
+
+  neo4j:
+    image: neo4j:5.24-community
+    container_name: bds_neo4j
+    environment:
+      NEO4J_AUTH: neo4j/password123
+      NEO4J_server_memory_heap_max__size: 1G
+    ports:
+      - "7474:7474"   # Neo4j Browser
+      - "7687:7687"   # Bolt
+    volumes:
+      - neo4jdata:/data
+      - ./checks:/checks:ro       
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p password123 'RETURN 1' > /dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 20s
+    networks: [lab]
+
+  valkey:
+    image: valkey/valkey:8.0
+    container_name: bds_valkey
+    ports:
+      - "6379:6379"
+    volumes:
+      - valkeydata:/data
+      - ./checks:/checks:ro        
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks: [lab]
+
+networks:
+  lab:
+    name: bds_lab
+
+volumes:
+  pgdata:
+  chdata:
+  cassdata:
+  mongodata:
+  neo4jdata:
+  valkeydata:
